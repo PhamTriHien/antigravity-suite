@@ -1,6 +1,6 @@
 (() => {
   // Never run inside user web apps opened in Antigravity's split embedded browser
-  if (!window.electronNative && !document.querySelector('.agy-shell')) {
+  if (document.body && !window.electronNative && !document.querySelector('.agy-shell')) {
     return 'Skipped non-Antigravity page';
   }
 
@@ -217,9 +217,11 @@
     window.__AGY_LAST_METRICS_CSS__ = css;
     let el = document.getElementById('antigravity-custom-theme-metrics');
     if (!el) {
+      const host = document.head || document.documentElement;
+      if (!host) return;
       el = document.createElement('style');
       el.id = 'antigravity-custom-theme-metrics';
-      document.head.appendChild(el);
+      host.appendChild(el);
     }
     el.textContent = css;
   }
@@ -368,9 +370,11 @@
 
     let styleEl = document.getElementById('antigravity-custom-theme-active');
     if (!styleEl) {
+      const host = document.head || document.documentElement;
+      if (!host) return;
       styleEl = document.createElement('style');
       styleEl.id = 'antigravity-custom-theme-active';
-      document.head.appendChild(styleEl);
+      host.appendChild(styleEl);
     }
 
     const overlayAlpha = mainTheme.clearBackdrop
@@ -1866,6 +1870,10 @@
 
   function removeCustomTheme() {
     clearTitleBarTimers();
+    if (window.__AGY_CORE_BOOT_AC__) {
+      try { window.__AGY_CORE_BOOT_AC__.abort(); } catch (e) {}
+      window.__AGY_CORE_BOOT_AC__ = null;
+    }
     if (window.__AGY_SAVE_TIMER__) { clearTimeout(window.__AGY_SAVE_TIMER__); window.__AGY_SAVE_TIMER__ = 0; }
     if (window.__AGY_BLUR_TIMER__) { clearTimeout(window.__AGY_BLUR_TIMER__); window.__AGY_BLUR_TIMER__ = 0; }
     if (window.__AGY_TICK_TIMER__) { clearTimeout(window.__AGY_TICK_TIMER__); window.__AGY_TICK_TIMER__ = 0; }
@@ -1932,16 +1940,6 @@
     }
   }
 
-  window.__ANTIGRAVITY_APPLY_CUSTOM_THEME__ = applyTheme;
-  window.__ANTIGRAVITY_REMOVE_CUSTOM_THEME__ = removeCustomTheme;
-  window.__ANTIGRAVITY_OPEN_THEME_MODAL__ = openCustomThemeModal;
-  window.__ANTIGRAVITY_SET_QUOTA__ = function(data) {
-    window.__AGY_QUOTA_DATA__ = data;
-    if (typeof renderQuotaWidget === 'function') renderQuotaWidget();
-  };
-
-  applyTheme();
-
   function openCustomThemeModal() {
     let backdrop = document.getElementById('agy-custom-theme-modal-backdrop');
     if (!backdrop) {
@@ -1972,6 +1970,7 @@
         </div>
       `;
 
+      if (!document.body) return;
       document.body.appendChild(backdrop);
 
       backdrop.addEventListener('click', (e) => {
@@ -3066,7 +3065,7 @@
 
     const baseLClip = `polygon(0 0, 100% 0, 100% ${hdrBottom}px, ${sw}px ${hdrBottom}px, ${sw}px 100%, 0 100%)`;
 
-    const hasHoleAttr = document.body.getAttribute('data-has-browser-hole') === 'true';
+    const hasHoleAttr = document.body?.getAttribute('data-has-browser-hole') === 'true';
     const holeEl = hasHoleAttr ? shell.querySelector('[data-browser-hole]:not([data-browser-hole="false"])') : null;
     if (holeEl) {
       if (window.__AGY_SHELL_RO__ && window.__AGY_HOLE_EL__ !== holeEl) {
@@ -3152,7 +3151,7 @@
       needsSync = true;
     }
     if (!needsSync) {
-      const hasHoleAttr = document.body.getAttribute('data-has-browser-hole') === 'true';
+      const hasHoleAttr = document.body?.getAttribute('data-has-browser-hole') === 'true';
       const holeEl = hasHoleAttr ? shell.querySelector('[data-browser-hole]:not([data-browser-hole="false"])') : null;
       const sideBody = shell.querySelector('[data-side-panel-body="true"]');
       const sideHasContent = Boolean(sideBody && sideBody.children.length > 0);
@@ -3171,6 +3170,9 @@
   }
 
   function tick(forceMetrics = false) {
+    if (!document.getElementById('antigravity-custom-theme-active')) {
+      applyTheme({}, { skipSave: true });
+    }
     injectMainSidebarButton();
     injectSidebarQuotaWidget();
     injectSettingsModalButton();
@@ -3212,81 +3214,122 @@
     }
   }
 
-  clearTitleBarTimers();
-  if (window.__AGY_SAVE_TIMER__) {
-    clearTimeout(window.__AGY_SAVE_TIMER__);
-    window.__AGY_SAVE_TIMER__ = 0;
-  }
-  if (window.__AGY_BLUR_TIMER__) {
-    clearTimeout(window.__AGY_BLUR_TIMER__);
-    window.__AGY_BLUR_TIMER__ = 0;
-  }
-  if (window.__AGY_TICK_TIMER__) {
-    clearTimeout(window.__AGY_TICK_TIMER__);
-    window.__AGY_TICK_TIMER__ = 0;
-  }
-  if (window.__AGY_QUOTA_TIMER__) {
-    clearInterval(window.__AGY_QUOTA_TIMER__);
-    window.__AGY_QUOTA_TIMER__ = 0;
-  }
-  if (window.__AGY_TICK_RAF__) {
-    cancelAnimationFrame(window.__AGY_TICK_RAF__);
-    window.__AGY_TICK_RAF__ = 0;
-  }
-  if (window.__AGY_METRICS_RAF__) {
-    cancelAnimationFrame(window.__AGY_METRICS_RAF__);
-    window.__AGY_METRICS_RAF__ = 0;
-  }
-  window.__AGY_LAST_METRICS_CSS__ = '';
-  if (window.__AGY_SHELL_RO__) {
-    try { window.__AGY_SHELL_RO__.disconnect(); } catch (e) {}
-    window.__AGY_SHELL_RO__ = null;
-  }
-  if (window.__AGY_SCROLL_AC__) {
-    try { window.__AGY_SCROLL_AC__.abort(); } catch (e) {}
-  }
-  window.__AGY_SCROLL_AC__ = new AbortController();
-  window.addEventListener('load', () => scheduleTitleBarSync(), { signal: window.__AGY_SCROLL_AC__.signal });
-  window.addEventListener('focus', () => syncTitleBarOverlay(), { signal: window.__AGY_SCROLL_AC__.signal });
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) syncTitleBarOverlay();
-  }, { signal: window.__AGY_SCROLL_AC__.signal });
-  document.querySelectorAll('[data-agy-scroll-bound]').forEach(el => delete el.dataset.agyScrollBound);
-  document.querySelectorAll('[data-agy-tbo-mounted]').forEach(el => delete el.dataset.agyTboMounted);
-  const staleBackdrop = document.getElementById('agy-custom-theme-modal-backdrop');
-  if (staleBackdrop) staleBackdrop.remove();
-  document.getElementById('agy-suite-sidebar-actions')?.remove();
-  document.getElementById('agy-custom-theme-sidebar-btn')?.remove();
-  const staleQuotaWidget = document.getElementById('agy-quota-sidebar-widget');
-  if (staleQuotaWidget) staleQuotaWidget.remove();
-  document.querySelectorAll('[data-agy-themed-surface]').forEach(el => delete el.dataset.agyThemedSurface);
-  document.querySelectorAll('[data-agy-delete-action], [data-agy-delete-title]').forEach(el => {
-    delete el.dataset.agyDeleteAction;
-    delete el.dataset.agyDeleteTitle;
-  });
-  const staleSettingsBtn = document.getElementById('agy-custom-theme-settings-btn');
-  if (staleSettingsBtn) staleSettingsBtn.remove();
-
-  window.__AGY_HOLE_EL__ = null;
-  window.__AGY_SIDE_EL__ = null;
-  window.__AGY_SIDE_HAS_CONTENT__ = false;
-  window.__AGY_FORCE_METRICS__ = false;
-  if (window.__AGY_MODAL_OBSERVER__) {
-    window.__AGY_MODAL_OBSERVER__.disconnect();
-  }
-  window.__AGY_MODAL_OBSERVER__ = new MutationObserver(scheduleTick);
-  window.__AGY_MODAL_OBSERVER__.observe(document.body, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['data-has-browser-hole', 'data-browser-hole']
-  });
-  tick(true);
-  window.__AGY_QUOTA_TIMER__ = setInterval(() => {
-    if (!document.hidden && window.__AGY_QUOTA_DATA__) {
-      renderQuotaWidget();
+  function bootCore() {
+    if (!document.head || !document.body) {
+      return 'Waiting for DOM';
     }
-  }, 60000);
+    if (!window.electronNative && !document.querySelector('.agy-shell')) {
+      return 'Skipped non-Antigravity page';
+    }
 
-  return 'Antigravity Custom Theme Engine Ready!';
+    clearTitleBarTimers();
+    if (window.__AGY_SAVE_TIMER__) {
+      clearTimeout(window.__AGY_SAVE_TIMER__);
+      window.__AGY_SAVE_TIMER__ = 0;
+    }
+    if (window.__AGY_BLUR_TIMER__) {
+      clearTimeout(window.__AGY_BLUR_TIMER__);
+      window.__AGY_BLUR_TIMER__ = 0;
+    }
+    if (window.__AGY_TICK_TIMER__) {
+      clearTimeout(window.__AGY_TICK_TIMER__);
+      window.__AGY_TICK_TIMER__ = 0;
+    }
+    if (window.__AGY_QUOTA_TIMER__) {
+      clearInterval(window.__AGY_QUOTA_TIMER__);
+      window.__AGY_QUOTA_TIMER__ = 0;
+    }
+    if (window.__AGY_TICK_RAF__) {
+      cancelAnimationFrame(window.__AGY_TICK_RAF__);
+      window.__AGY_TICK_RAF__ = 0;
+    }
+    if (window.__AGY_METRICS_RAF__) {
+      cancelAnimationFrame(window.__AGY_METRICS_RAF__);
+      window.__AGY_METRICS_RAF__ = 0;
+    }
+    window.__AGY_LAST_METRICS_CSS__ = '';
+    if (window.__AGY_SHELL_RO__) {
+      try { window.__AGY_SHELL_RO__.disconnect(); } catch (e) {}
+      window.__AGY_SHELL_RO__ = null;
+    }
+    if (window.__AGY_SCROLL_AC__) {
+      try { window.__AGY_SCROLL_AC__.abort(); } catch (e) {}
+    }
+    window.__AGY_SCROLL_AC__ = new AbortController();
+    window.addEventListener('load', () => scheduleTitleBarSync(), { signal: window.__AGY_SCROLL_AC__.signal });
+    window.addEventListener('focus', () => syncTitleBarOverlay(), { signal: window.__AGY_SCROLL_AC__.signal });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) syncTitleBarOverlay();
+    }, { signal: window.__AGY_SCROLL_AC__.signal });
+    document.querySelectorAll('[data-agy-scroll-bound]').forEach(el => delete el.dataset.agyScrollBound);
+    document.querySelectorAll('[data-agy-tbo-mounted]').forEach(el => delete el.dataset.agyTboMounted);
+    const staleBackdrop = document.getElementById('agy-custom-theme-modal-backdrop');
+    if (staleBackdrop) staleBackdrop.remove();
+    document.getElementById('agy-suite-sidebar-actions')?.remove();
+    document.getElementById('agy-custom-theme-sidebar-btn')?.remove();
+    const staleQuotaWidget = document.getElementById('agy-quota-sidebar-widget');
+    if (staleQuotaWidget) staleQuotaWidget.remove();
+    document.querySelectorAll('[data-agy-themed-surface]').forEach(el => delete el.dataset.agyThemedSurface);
+    document.querySelectorAll('[data-agy-delete-action], [data-agy-delete-title]').forEach(el => {
+      delete el.dataset.agyDeleteAction;
+      delete el.dataset.agyDeleteTitle;
+    });
+    const staleSettingsBtn = document.getElementById('agy-custom-theme-settings-btn');
+    if (staleSettingsBtn) staleSettingsBtn.remove();
+
+    window.__AGY_HOLE_EL__ = null;
+    window.__AGY_SIDE_EL__ = null;
+    window.__AGY_SIDE_HAS_CONTENT__ = false;
+    window.__AGY_FORCE_METRICS__ = false;
+    if (window.__AGY_MODAL_OBSERVER__) {
+      window.__AGY_MODAL_OBSERVER__.disconnect();
+    }
+
+    window.__ANTIGRAVITY_APPLY_CUSTOM_THEME__ = applyTheme;
+    window.__ANTIGRAVITY_REMOVE_CUSTOM_THEME__ = removeCustomTheme;
+    window.__ANTIGRAVITY_OPEN_THEME_MODAL__ = openCustomThemeModal;
+    window.__ANTIGRAVITY_SET_QUOTA__ = function(data) {
+      window.__AGY_QUOTA_DATA__ = data;
+      if (typeof renderQuotaWidget === 'function') renderQuotaWidget();
+    };
+
+    applyTheme();
+
+    window.__AGY_MODAL_OBSERVER__ = new MutationObserver(scheduleTick);
+    window.__AGY_MODAL_OBSERVER__.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-has-browser-hole', 'data-browser-hole']
+    });
+    tick(true);
+    window.__AGY_QUOTA_TIMER__ = setInterval(() => {
+      if (!document.hidden && window.__AGY_QUOTA_DATA__) {
+        renderQuotaWidget();
+      }
+    }, 60000);
+
+    return 'Antigravity Custom Theme Engine Ready!';
+  }
+
+  if (window.__AGY_CORE_BOOT_AC__) {
+    try { window.__AGY_CORE_BOOT_AC__.abort(); } catch (e) {}
+    window.__AGY_CORE_BOOT_AC__ = null;
+  }
+  if (document.head && document.body) {
+    return bootCore();
+  }
+  const bootAc = new AbortController();
+  window.__AGY_CORE_BOOT_AC__ = bootAc;
+  const finishBoot = () => {
+    if (!document.head || !document.body) return;
+    if (window.__AGY_CORE_BOOT_AC__ === bootAc) {
+      window.__AGY_CORE_BOOT_AC__ = null;
+    }
+    bootAc.abort();
+    bootCore();
+  };
+  document.addEventListener('DOMContentLoaded', finishBoot, { signal: bootAc.signal });
+  window.addEventListener('load', finishBoot, { signal: bootAc.signal });
+  return 'Antigravity Custom Theme Engine Deferred (waiting for DOM)';
 })();

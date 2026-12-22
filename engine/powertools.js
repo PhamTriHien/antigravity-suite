@@ -1,11 +1,6 @@
 (() => {
-  if (!window.electronNative && !document.querySelector('.agy-shell')) {
+  if (document.body && !window.electronNative && !document.querySelector('.agy-shell')) {
     return;
-  }
-
-  // Clean up any prior hot-reloaded instance first.
-  if (typeof window.__ANTIGRAVITY_REMOVE_POWERTOOLS__ === 'function') {
-    try { window.__ANTIGRAVITY_REMOVE_POWERTOOLS__(); } catch (e) {}
   }
 
   const PT_STYLE_ID = 'agy-powertools-style';
@@ -96,6 +91,7 @@
   function showToast(msg, tone = 'info') {
     let el = document.getElementById(PT_TOAST_ID);
     if (!el) {
+      if (!document.body) return;
       el = document.createElement('div');
       el.id = PT_TOAST_ID;
       document.body.appendChild(el);
@@ -528,7 +524,9 @@
         transform: translateY(0);
       }
     `;
-    document.head.appendChild(style);
+    const host = document.head || document.documentElement;
+    if (!host) return;
+    host.appendChild(style);
   }
 
   function applyCompactClass() {
@@ -923,6 +921,7 @@
       ${orchHtml}
     `;
 
+    if (!document.body) return;
     document.body.appendChild(pop);
     const rect = anchorBtn.getBoundingClientRect();
     const popRect = pop.getBoundingClientRect();
@@ -982,6 +981,7 @@
       overlay.addEventListener('click', (e) => {
         if (e.target === overlay) overlay.remove();
       });
+      if (!document.body) return;
       document.body.appendChild(overlay);
     }
     renderDashboard();
@@ -1512,101 +1512,136 @@
     syncTimer = setTimeout(runSync, 140);
   }
 
-  // Global hooks called from Rust CDP daemon
-  window.__ANTIGRAVITY_SET_SESSION_STATS__ = function (data) {
-    window.__AGY_SESSION_STATS__ = data;
-    renderComposerBar();
-    syncToolProgressAndCollapse();
-  };
+  function bootPowertools() {
+    if (!document.head || !document.body) return;
+    if (!window.electronNative && !document.querySelector('.agy-shell')) return;
 
-  window.__ANTIGRAVITY_SET_DASHBOARD__ = function (data) {
-    window.__AGY_DASHBOARD_DATA__ = data;
-    renderDashboard();
-  };
-
-  window.__ANTIGRAVITY_REMOVE_POWERTOOLS__ = function () {
-    if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
-    if (window.__AGY_PT_TOAST_TIMER__) { clearTimeout(window.__AGY_PT_TOAST_TIMER__); window.__AGY_PT_TOAST_TIMER__ = 0; }
-    if (window.__AGY_PT_OBSERVER__) {
-      try { window.__AGY_PT_OBSERVER__.disconnect(); } catch (e) {}
-      window.__AGY_PT_OBSERVER__ = null;
+    // Clean up any prior hot-reloaded instance first.
+    if (typeof window.__ANTIGRAVITY_REMOVE_POWERTOOLS__ === 'function') {
+      try { window.__ANTIGRAVITY_REMOVE_POWERTOOLS__(); } catch (e) {}
     }
-    if (window.__AGY_PT_AC__) {
-      try { window.__AGY_PT_AC__.abort(); } catch (e) {}
-      window.__AGY_PT_AC__ = null;
-    }
-    document.documentElement.removeAttribute('data-agy-compact');
-    document.getElementById(PT_STYLE_ID)?.remove();
-    document.getElementById(PT_SIDEBAR_BTN_ID)?.remove();
-    document.getElementById(PT_CONTEXT_POPOVER_ID)?.remove();
-    document.getElementById(PT_DASH_ID)?.remove();
-    document.getElementById(PT_TOAST_ID)?.remove();
-    document.querySelectorAll(`.${PT_COMPOSER_BAR_CLASS}, .agy-pt-branch-btn, .agy-pt-edit-btn, .agy-pt-tool-summary, .agy-pt-inline-editor`).forEach((el) => el.remove());
-  };
 
-  const ac = new AbortController();
-  window.__AGY_PT_AC__ = ac;
+    // Global hooks called from Rust CDP daemon
+    window.__ANTIGRAVITY_SET_SESSION_STATS__ = function (data) {
+      window.__AGY_SESSION_STATS__ = data;
+      renderComposerBar();
+      syncToolProgressAndCollapse();
+    };
 
-  document.addEventListener('click', (e) => {
-    const ctxBtn = e.target?.closest?.('[data-agy-pt-ctx-btn="1"]');
-    if (ctxBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      toggleContextPopover(ctxBtn);
-      return;
-    }
-    const pop = document.getElementById(PT_CONTEXT_POPOVER_ID);
-    if (pop && !pop.contains(e.target)) {
-      pop.remove();
-    }
-  }, { signal: ac.signal });
+    window.__ANTIGRAVITY_SET_DASHBOARD__ = function (data) {
+      window.__AGY_DASHBOARD_DATA__ = data;
+      renderDashboard();
+    };
 
-  window.addEventListener('popstate', scheduleSync, { signal: ac.signal });
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
+    window.__ANTIGRAVITY_REMOVE_POWERTOOLS__ = function () {
+      if (window.__AGY_PT_BOOT_AC__) {
+        try { window.__AGY_PT_BOOT_AC__.abort(); } catch (e) {}
+        window.__AGY_PT_BOOT_AC__ = null;
+      }
+      if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
+      if (window.__AGY_PT_TOAST_TIMER__) { clearTimeout(window.__AGY_PT_TOAST_TIMER__); window.__AGY_PT_TOAST_TIMER__ = 0; }
+      if (window.__AGY_PT_OBSERVER__) {
+        try { window.__AGY_PT_OBSERVER__.disconnect(); } catch (e) {}
+        window.__AGY_PT_OBSERVER__ = null;
+      }
+      if (window.__AGY_PT_AC__) {
+        try { window.__AGY_PT_AC__.abort(); } catch (e) {}
+        window.__AGY_PT_AC__ = null;
+      }
+      document.documentElement.removeAttribute('data-agy-compact');
+      document.getElementById(PT_STYLE_ID)?.remove();
+      document.getElementById(PT_SIDEBAR_BTN_ID)?.remove();
       document.getElementById(PT_CONTEXT_POPOVER_ID)?.remove();
       document.getElementById(PT_DASH_ID)?.remove();
+      document.getElementById(PT_TOAST_ID)?.remove();
+      document.querySelectorAll(`.${PT_COMPOSER_BAR_CLASS}, .agy-pt-branch-btn, .agy-pt-edit-btn, .agy-pt-tool-summary, .agy-pt-inline-editor`).forEach((el) => el.remove());
+    };
+
+    const ac = new AbortController();
+    window.__AGY_PT_AC__ = ac;
+
+    document.addEventListener('click', (e) => {
+      const ctxBtn = e.target?.closest?.('[data-agy-pt-ctx-btn="1"]');
+      if (ctxBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleContextPopover(ctxBtn);
+        return;
+      }
+      const pop = document.getElementById(PT_CONTEXT_POPOVER_ID);
+      if (pop && !pop.contains(e.target)) {
+        pop.remove();
+      }
+    }, { signal: ac.signal });
+
+    window.addEventListener('popstate', scheduleSync, { signal: ac.signal });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        document.getElementById(PT_CONTEXT_POPOVER_ID)?.remove();
+        document.getElementById(PT_DASH_ID)?.remove();
+      }
+    }, { signal: ac.signal });
+
+    if (!window.__AGY_PT_HISTORY_PATCHED__) {
+      window.__AGY_PT_HISTORY_PATCHED__ = true;
+      const origPush = history.pushState;
+      const origReplace = history.replaceState;
+      history.pushState = function (...args) {
+        const r = origPush.apply(this, args);
+        window.dispatchEvent(new Event('agy-pt-nav'));
+        return r;
+      };
+      history.replaceState = function (...args) {
+        const r = origReplace.apply(this, args);
+        window.dispatchEvent(new Event('agy-pt-nav'));
+        return r;
+      };
     }
-  }, { signal: ac.signal });
+    window.addEventListener('agy-pt-nav', scheduleSync, { signal: ac.signal });
 
-  if (!window.__AGY_PT_HISTORY_PATCHED__) {
-    window.__AGY_PT_HISTORY_PATCHED__ = true;
-    const origPush = history.pushState;
-    const origReplace = history.replaceState;
-    history.pushState = function (...args) {
-      const r = origPush.apply(this, args);
-      window.dispatchEvent(new Event('agy-pt-nav'));
-      return r;
-    };
-    history.replaceState = function (...args) {
-      const r = origReplace.apply(this, args);
-      window.dispatchEvent(new Event('agy-pt-nav'));
-      return r;
-    };
-  }
-  window.addEventListener('agy-pt-nav', scheduleSync, { signal: ac.signal });
+    function isOwnPowertoolsNode(node) {
+      if (!node || node.nodeType !== 1) return false;
+      return Boolean(
+        node.id === PT_CONTEXT_POPOVER_ID ||
+        node.id === PT_DASH_ID ||
+        node.id === PT_TOAST_ID ||
+        node.classList?.contains(PT_COMPOSER_BAR_CLASS) ||
+        node.closest?.(`#${PT_CONTEXT_POPOVER_ID}, #${PT_DASH_ID}, #${PT_TOAST_ID}, .${PT_COMPOSER_BAR_CLASS}`)
+      );
+    }
 
-  function isOwnPowertoolsNode(node) {
-    if (!node || node.nodeType !== 1) return false;
-    return Boolean(
-      node.id === PT_CONTEXT_POPOVER_ID ||
-      node.id === PT_DASH_ID ||
-      node.id === PT_TOAST_ID ||
-      node.classList?.contains(PT_COMPOSER_BAR_CLASS) ||
-      node.closest?.(`#${PT_CONTEXT_POPOVER_ID}, #${PT_DASH_ID}, #${PT_TOAST_ID}, .${PT_COMPOSER_BAR_CLASS}`)
-    );
-  }
-
-  window.__AGY_PT_OBSERVER__ = new MutationObserver((mutations) => {
-    const hasExternal = mutations.some((m) => {
-      if (isOwnPowertoolsNode(m.target)) return false;
-      for (const n of m.addedNodes) if (!isOwnPowertoolsNode(n)) return true;
-      for (const n of m.removedNodes) if (!isOwnPowertoolsNode(n)) return true;
-      return false;
+    window.__AGY_PT_OBSERVER__ = new MutationObserver((mutations) => {
+      const hasExternal = mutations.some((m) => {
+        if (isOwnPowertoolsNode(m.target)) return false;
+        for (const n of m.addedNodes) if (!isOwnPowertoolsNode(n)) return true;
+        for (const n of m.removedNodes) if (!isOwnPowertoolsNode(n)) return true;
+        return false;
+      });
+      if (hasExternal) scheduleSync();
     });
-    if (hasExternal) scheduleSync();
-  });
-  window.__AGY_PT_OBSERVER__.observe(document.body, { childList: true, subtree: true });
+    window.__AGY_PT_OBSERVER__.observe(document.body, { childList: true, subtree: true });
 
-  runSync();
+    runSync();
+  }
+
+  if (window.__AGY_PT_BOOT_AC__) {
+    try { window.__AGY_PT_BOOT_AC__.abort(); } catch (e) {}
+    window.__AGY_PT_BOOT_AC__ = null;
+  }
+  if (document.head && document.body) {
+    bootPowertools();
+    return;
+  }
+  const bootAc = new AbortController();
+  window.__AGY_PT_BOOT_AC__ = bootAc;
+  const finishBoot = () => {
+    if (!document.head || !document.body) return;
+    if (window.__AGY_PT_BOOT_AC__ === bootAc) {
+      window.__AGY_PT_BOOT_AC__ = null;
+    }
+    bootAc.abort();
+    bootPowertools();
+  };
+  document.addEventListener('DOMContentLoaded', finishBoot, { signal: bootAc.signal });
+  window.addEventListener('load', finishBoot, { signal: bootAc.signal });
 })();
