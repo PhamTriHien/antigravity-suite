@@ -898,10 +898,13 @@
       `;
     }).join('');
 
-    const orchHtml = (ctx.orchestratorModels || []).length
+    const models = Array.isArray(ctx.orchestratorModels) ? ctx.orchestratorModels : [];
+    const showModels = ctx.hasOrchestrator ? models.length > 0 : models.length > 1;
+    const modelsTitle = ctx.hasOrchestrator ? 'Orchestrator Models' : 'Models gần đây';
+    const orchHtml = showModels
       ? `<div class="agy-pt-ctx-section">
-          <div style="font-weight:600;color:var(--agy-pt-ink, #e2e8f0);margin-bottom:4px;">Orchestrator Models</div>
-          ${ctx.orchestratorModels.map((m) => `
+          <div style="font-weight:600;color:var(--agy-pt-ink, #e2e8f0);margin-bottom:4px;">${modelsTitle}</div>
+          ${models.map((m) => `
             <div style="display:flex;justify-content:space-between;margin-top:3px;">
               <span>${m.isCurrent ? '● ' : ''}${escHtml(m.role ? `[${m.role}] ` : '')}${escHtml(m.fullName)}</span>
               <span>${escHtml(fmtTokens(m.usedTokens))}${m.usedPercent != null ? ` (${m.usedPercent}%)` : ''}</span>

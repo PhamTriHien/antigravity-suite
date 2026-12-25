@@ -346,6 +346,8 @@ pub struct DecodedGeneration {
     pub model_id: String,
     pub model_enum: Option<i64>,
     pub execution_model_enum: Option<i64>,
+    pub has_planner_cfg: bool,
+    pub is_worker: bool,
     pub role: String,
     pub provider_input_tokens: Option<u64>,
     pub input_tokens: u64,
@@ -501,8 +503,10 @@ pub fn decode_generation(index: i64, bytes: &[u8]) -> Option<DecodedGeneration> 
     let breakdown = ctx.nested(3);
 
     let model_enum = chat.first_i64(3).filter(|&v| v != 0);
+    let has_planner_cfg = !planner_cfg.is_empty();
     let execution_model_enum = plan_execute.first_i64(1).filter(|&v| v != 0);
     let model_id = chat.first_string(19);
+    let is_worker = model_id.to_ascii_lowercase().contains("worker") || model_enum == Some(1669);
     let mut model_name = chat.first_string(21);
     if model_name.is_empty() {
         model_name = model_id.clone();
@@ -515,7 +519,7 @@ pub fn decode_generation(index: i64, bytes: &[u8]) -> Option<DecodedGeneration> 
         }
     }
 
-    let role = if model_id.to_ascii_lowercase().contains("worker") || model_enum == Some(1669) {
+    let role = if is_worker {
         "execution".to_string()
     } else if let Some(exec_enum) = execution_model_enum {
         if model_enum == Some(exec_enum) {
@@ -634,6 +638,8 @@ pub fn decode_generation(index: i64, bytes: &[u8]) -> Option<DecodedGeneration> 
         model_id,
         model_enum,
         execution_model_enum,
+        has_planner_cfg,
+        is_worker,
         role,
         provider_input_tokens,
         input_tokens,
@@ -1433,6 +1439,18 @@ struct TailGen {
     data_len: usize,
 }
 
+#[derive(Debug, Clone)]
+struct EpochModelState {
+    short_name: String,
+    full_name: String,
+    model_enum: Option<i64>,
+    is_worker: bool,
+    explicit_role: String,
+    used_tokens: u64,
+    max_tokens: Option<u64>,
+    used_percent: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct GenAccumulator {
     total_new_in: u64,
@@ -1449,11 +1467,11 @@ struct GenAccumulator {
     latest_ttft_ms: Option<f64>,
     latest_cache_hit_percent: Option<f64>,
     request_count: usize,
-    known_exec: Option<i64>,
-    has_orchestrator: bool,
-    orch_map: HashMap<String, OrchestratorModelInfo>,
-    orch_order: Vec<String>,
-    last_orch_key: String,
+    latest_planner_exec: Option<Option<i64>>,
+    epoch_has_legacy_orch: bool,
+    epoch_models: HashMap<String, EpochModelState>,
+    epoch_order: Vec<String>,
+    last_epoch_key: String,
     latest_gen: Option<DecodedGeneration>,
     latest_fallback_gen: Option<DecodedGeneration>,
     latest_categories_hint: Vec<ContextCategory>,
@@ -1471,7 +1489,7 @@ impl GenAccumulator {
     fn resolve_role(&self, g: &DecodedGeneration) -> String {
         if !g.role.is_empty() {
             g.role.clone()
-        } else if let (Some(exec), Some(me)) = (self.known_exec, g.model_enum) {
+        } else if let (Some(exec), Some(me)) = (self.latest_planner_exec.flatten(), g.model_enum) {
             if me == exec {
                 "execution".to_string()
             } else {
@@ -1488,6 +1506,9 @@ impl GenAccumulator {
         turns: &mut [CachedTurn],
         compaction_steps: &BTreeSet<i64>,
     ) {
+        if g.has_planner_cfg {
+            self.latest_planner_exec = Some(g.execution_model_enum);
+        }
         if let Some(me) = g.model_enum {
             if !g.model_name.is_empty() {
                 self.enum_to_name.insert(me, g.model_name.clone());
@@ -1598,9 +1619,10 @@ impl GenAccumulator {
                     self.session_drop_compactions += 1;
                 }
                 if crossed_db_cp || crossed_drop_cp {
-                    self.orch_map.clear();
-                    self.orch_order.clear();
-                    self.last_orch_key.clear();
+                    self.epoch_models.clear();
+                    self.epoch_order.clear();
+                    self.last_epoch_key.clear();
+                    self.epoch_has_legacy_orch = false;
                 }
                 if used > 0 {
                     self.last_overall_used = used;
@@ -1614,6 +1636,13 @@ impl GenAccumulator {
                 self.latest_gen = Some(g.clone());
 
                 if used > 0 && !g.model_name.is_empty() {
+                    if g.is_worker
+                        || g.role == "execution"
+                        || g.role == "planner"
+                        || g.model_name.to_ascii_lowercase().contains("orchestrator")
+                    {
+                        self.epoch_has_legacy_orch = true;
+                    }
                     let short = short_model_name(&g.model_name);
                     let raw_max = g
                         .context
@@ -1626,38 +1655,29 @@ impl GenAccumulator {
                                 .copied()
                                 .filter(|&m| m >= used)
                         });
-                    let eff_role = if self.has_orchestrator {
-                        if role.is_empty() {
-                            "planner".to_string()
-                        } else {
-                            role
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let key = format!("{eff_role}:{}", short.to_ascii_lowercase());
-                    if !self.orch_map.contains_key(&key) {
-                        self.orch_order.push(key.clone());
+                    let key = short.to_ascii_lowercase();
+                    if !self.epoch_models.contains_key(&key) {
+                        self.epoch_order.push(key.clone());
                     }
-                    let prev_max = self.orch_map.get(&key).and_then(|p| p.max_tokens);
+                    let prev_max = self.epoch_models.get(&key).and_then(|p| p.max_tokens);
                     let resolved_max = raw_max.or(prev_max);
                     let used_pct = resolved_max
                         .filter(|&m| m > 0)
                         .map(|m| round1(used as f64 / m as f64 * 100.0));
-                    self.orch_map.insert(
+                    self.epoch_models.insert(
                         key.clone(),
-                        OrchestratorModelInfo {
-                            role: eff_role,
+                        EpochModelState {
                             short_name: short,
                             full_name: g.model_name.clone(),
+                            model_enum: g.model_enum,
+                            is_worker: g.is_worker,
+                            explicit_role: g.role.clone(),
                             used_tokens: used,
                             max_tokens: resolved_max,
                             used_percent: used_pct,
-                            compactions: 0,
-                            is_current: false,
                         },
                     );
-                    self.last_orch_key = key;
+                    self.last_epoch_key = key;
                 }
             }
         }
@@ -1994,48 +2014,10 @@ impl CachedSession {
         }
 
         let loaded_gens = self.fetch_gens(&conn, need_full_load, cur_max_gen);
-        if !need_full_load {
-            let flipped_exec = self.committed_gen_acc.request_count > 0
-                && self.committed_gen_acc.known_exec.is_none()
-                && loaded_gens
-                    .iter()
-                    .any(|tg| tg.gen.execution_model_enum.is_some());
-            let flipped_orch = self.committed_gen_acc.request_count > 0
-                && !self.committed_gen_acc.has_orchestrator
-                && loaded_gens.iter().any(|tg| {
-                    let g = &tg.gen;
-                    g.execution_model_enum.is_some()
-                        || g.role == "execution"
-                        || g.role == "planner"
-                        || g.model_name.to_ascii_lowercase().contains("orchestrator")
-                });
-            if flipped_exec || flipped_orch {
-                self.reset_all();
-                let _ = self.update_transcript(transcript_path);
-                let all_gens = self.fetch_gens(&conn, true, cur_max_gen);
-                self.apply_initial_db_load(&conn, all_gens, cur_max_gen, cur_max_step);
-                self.fill_turn_durations(&conn, true);
-                self.db_stamp = cur_db_stamp;
-                self.wal_stamp = cur_wal_stamp;
-                return true;
-            }
-        }
-
         if need_full_load {
             self.apply_initial_db_load(&conn, loaded_gens, cur_max_gen, cur_max_step);
         } else {
             for tg in loaded_gens {
-                if self.committed_gen_acc.known_exec.is_none() {
-                    self.committed_gen_acc.known_exec = tg.gen.execution_model_enum;
-                }
-                if !self.committed_gen_acc.has_orchestrator
-                    && (self.committed_gen_acc.known_exec.is_some()
-                        || tg.gen.role == "execution"
-                        || tg.gen.role == "planner"
-                        || tg.gen.model_name.to_ascii_lowercase().contains("orchestrator"))
-                {
-                    self.committed_gen_acc.has_orchestrator = true;
-                }
                 self.tail_gens.insert(tg.gen.index, tg);
             }
             self.fetch_checkpoints(&conn, false);
@@ -2306,16 +2288,6 @@ impl CachedSession {
         self.recent_covered_req_ids.clear();
         self.turns_were_empty_on_promote = false;
 
-        self.committed_gen_acc.known_exec =
-            all_gens.iter().find_map(|tg| tg.gen.execution_model_enum);
-        self.committed_gen_acc.has_orchestrator = self.committed_gen_acc.known_exec.is_some()
-            || all_gens.iter().any(|tg| {
-                let g = &tg.gen;
-                g.role == "execution"
-                    || g.role == "planner"
-                    || g.model_name.to_ascii_lowercase().contains("orchestrator")
-            });
-
         for tg in all_gens {
             self.tail_gens.insert(tg.gen.index, tg);
         }
@@ -2500,13 +2472,42 @@ impl CachedSession {
             acc.session_drop_compactions
         };
 
+        let (has_orchestrator, active_exec_enum) = match acc.latest_planner_exec {
+            Some(Some(exec)) => (true, Some(exec)),
+            Some(None) => (false, None),
+            None => (acc.epoch_has_legacy_orch, None),
+        };
+
         let mut orchestrator_models: Vec<OrchestratorModelInfo> = acc
-            .orch_order
+            .epoch_order
             .into_iter()
             .filter_map(|k| {
-                let mut info = acc.orch_map.remove(&k)?;
-                info.is_current = k == acc.last_orch_key;
-                Some(info)
+                let st = acc.epoch_models.remove(&k)?;
+                let role = if !has_orchestrator {
+                    String::new()
+                } else if st.is_worker {
+                    "execution".to_string()
+                } else if let Some(exec) = active_exec_enum {
+                    if st.model_enum == Some(exec) {
+                        "execution".to_string()
+                    } else {
+                        "planner".to_string()
+                    }
+                } else if !st.explicit_role.is_empty() {
+                    st.explicit_role
+                } else {
+                    "planner".to_string()
+                };
+                Some(OrchestratorModelInfo {
+                    role,
+                    short_name: st.short_name,
+                    full_name: st.full_name,
+                    used_tokens: st.used_tokens,
+                    max_tokens: st.max_tokens,
+                    used_percent: st.used_percent,
+                    compactions: 0,
+                    is_current: k == acc.last_epoch_key,
+                })
             })
             .collect();
         if orchestrator_models.len() == 1 && compactions > orchestrator_models[0].compactions {
@@ -2631,7 +2632,7 @@ impl CachedSession {
                 used_percent: max_tokens.map(|m| round1(used_tokens as f64 / m as f64 * 100.0)),
                 categories,
                 compactions,
-                has_orchestrator: acc.has_orchestrator,
+                has_orchestrator,
                 orchestrator_models,
             }
         });
@@ -3949,6 +3950,150 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wg.role, "execution");
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn orchestrator_to_standalone_switch_clears_orch_mode_incrementally_and_on_cold_load() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("agy_orch_switch_{uniq}"));
+        let conv_dir = temp_root.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let db_path = conv_dir.join("conv-switch.db");
+
+        let make_gen_cfg = |display: &str,
+                            model_id: &str,
+                            model_enum: u64,
+                            planner_mode: Option<Option<u64>>,
+                            input: u64,
+                            cache: u64,
+                            step: u64|
+         -> Vec<u8> {
+            let mut usage = pb_varint(2, input);
+            usage.extend_from_slice(&pb_varint(5, cache));
+            usage.extend_from_slice(&pb_varint(3, 100));
+            let mut ctx = pb_varint(1, input + cache);
+            ctx.extend_from_slice(&pb_varint(4, 512_000));
+            let start = pb_bytes(10, &ctx);
+            let mut chat = pb_varint(3, model_enum);
+            chat.extend_from_slice(&pb_bytes(19, model_id.as_bytes()));
+            chat.extend_from_slice(&pb_bytes(21, display.as_bytes()));
+            chat.extend_from_slice(&pb_bytes(4, &usage));
+            chat.extend_from_slice(&pb_bytes(9, &start));
+            let mut gen = pb_bytes(1, &chat);
+            gen.extend_from_slice(&pb_varint(2, step));
+            if let Some(exec_opt) = planner_mode {
+                let mut cfg = pb_varint(1, 1);
+                if let Some(ee) = exec_opt {
+                    let pe = pb_varint(1, ee);
+                    cfg.extend_from_slice(&pb_bytes(60, &pe));
+                }
+                gen.extend_from_slice(&pb_bytes(3, &cfg));
+            }
+            gen
+        };
+
+        let make_cp_payload = |summary: &str| -> Vec<u8> {
+            let cp = pb_bytes(5, summary.as_bytes());
+            pb_bytes(30, &cp)
+        };
+
+        let assert_eq_ignoring_ts = |a: &SessionTelemetry, b: &SessionTelemetry| {
+            let mut va = serde_json::to_value(a).unwrap();
+            let mut vb = serde_json::to_value(b).unwrap();
+            va.as_object_mut().unwrap().remove("updatedAtMs");
+            vb.as_object_mut().unwrap().remove("updatedAtMs");
+            assert_eq!(va, vb);
+        };
+
+        // Phase 1: ancient Orchestrator/worker -> compaction -> active Orchestrator (Neon + Helium)
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);
+                 CREATE INDEX idx_steps_step_type ON steps(step_type);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (10, 23, 3, X'', ?1)",
+                rusqlite::params![make_cp_payload("Compacted ancient history")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1), (1, ?2), (2, ?3), (3, ?4)",
+                rusqlite::params![
+                    make_gen_cfg("Orchestrator (Neon)", "gemini-pro-orchestrator-neon", 1537, None, 100_000, 100_000, 1),
+                    make_gen_cfg("Gemini 4 Hydrogen (Orchestrator)", "gemini-flash-worker-agy", 1669, None, 50_000, 150_000, 2),
+                    make_gen_cfg("Gemini Neon (XHigh)", "gemini-4-neon", 1535, None, 20_000, 180_000, 11),
+                    make_gen_cfg("Gemini Helium (XHigh)", "gemini-4-helium", 1559, Some(Some(1559)), 20_000, 200_000, 12),
+                ],
+            )
+            .unwrap();
+        }
+
+        let mut cache = SessionTelemetryCache::default();
+        let (inc1, _) = cache.get_or_update(&temp_root, "conv-switch");
+        let full1 = build_session_telemetry(&temp_root, "conv-switch");
+        assert_eq_ignoring_ts(&inc1, &full1);
+        let ctx1 = inc1.context.unwrap();
+        assert!(ctx1.has_orchestrator);
+        assert_eq!(ctx1.orchestrator_models.len(), 2);
+        assert_eq!(ctx1.orchestrator_models[0].role, "planner");
+        assert_eq!(ctx1.orchestrator_models[1].role, "execution");
+
+        // Phase 2: switch to standalone Gemini Neon (planner_cfg stripped from gen 3, gen 4 has planner_cfg without field 60)
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE gen_metadata SET data = ?1 WHERE idx = 3",
+                rusqlite::params![make_gen_cfg("Gemini Helium (XHigh)", "gemini-4-helium", 1559, None, 20_000, 200_000, 12)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (4, ?1)",
+                rusqlite::params![make_gen_cfg("Gemini Neon (XHigh)", "gemini-4-neon", 1535, Some(None), 18_000, 220_000, 13)],
+            )
+            .unwrap();
+        }
+
+        let (inc2, _) = cache.get_or_update(&temp_root, "conv-switch");
+        let full2 = build_session_telemetry(&temp_root, "conv-switch");
+        assert_eq_ignoring_ts(&inc2, &full2);
+        let ctx2 = inc2.context.unwrap();
+        assert!(!ctx2.has_orchestrator);
+        assert!(ctx2.orchestrator_models.iter().all(|m| m.role.is_empty()));
+
+        // Phase 3: switch back to Orchestrator (planner_cfg stripped from gen 4, gen 5 has exec=1559)
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE gen_metadata SET data = ?1 WHERE idx = 4",
+                rusqlite::params![make_gen_cfg("Gemini Neon (XHigh)", "gemini-4-neon", 1535, None, 18_000, 220_000, 13)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (5, ?1)",
+                rusqlite::params![make_gen_cfg("Gemini Helium (XHigh)", "gemini-4-helium", 1559, Some(Some(1559)), 10_000, 238_000, 14)],
+            )
+            .unwrap();
+        }
+
+        let (inc3, _) = cache.get_or_update(&temp_root, "conv-switch");
+        let full3 = build_session_telemetry(&temp_root, "conv-switch");
+        assert_eq_ignoring_ts(&inc3, &full3);
+        let ctx3 = inc3.context.unwrap();
+        assert!(ctx3.has_orchestrator);
+        assert_eq!(ctx3.orchestrator_models.len(), 2);
+        assert_eq!(ctx3.orchestrator_models[0].short_name, "Neon");
+        assert_eq!(ctx3.orchestrator_models[0].role, "planner");
+        assert_eq!(ctx3.orchestrator_models[1].short_name, "Helium");
+        assert_eq!(ctx3.orchestrator_models[1].role, "execution");
+        assert!(ctx3.orchestrator_models[1].is_current);
 
         let _ = fs::remove_dir_all(&temp_root);
     }
