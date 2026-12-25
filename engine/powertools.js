@@ -805,12 +805,16 @@
         );
       }
 
-      // Cache Hit %
-      if (sp.cacheHitPercent != null) {
-        const cTone = sp.cacheHitPercent >= 70 ? 'is-good' : sp.cacheHitPercent >= 40 ? 'is-warn' : 'is-bad';
+      // Cache Hit % (latest request, tooltip includes session average)
+      const liveCache = sp.latestCacheHitPercent != null ? sp.latestCacheHitPercent : sp.cacheHitPercent;
+      if (liveCache != null) {
+        const cTone = liveCache >= 70 ? 'is-good' : liveCache >= 40 ? 'is-warn' : 'is-bad';
+        const cTip = (sp.latestCacheHitPercent != null && sp.cacheHitPercent != null)
+          ? `Cache lượt gần nhất: ${sp.latestCacheHitPercent}% · Trung bình phiên: ${sp.cacheHitPercent}%`
+          : 'Tỷ lệ tái sử dụng Cache (Cache Read / Total Input)';
         parts.push(
-          `<span class="agy-pt-pill ${cTone}" title="Tỷ lệ tái sử dụng Cache (Cache Read / Total Input)">` +
-            `Cache ${sp.cacheHitPercent}%` +
+          `<span class="agy-pt-pill ${cTone}" title="${escHtml(cTip)}">` +
+            `Cache ${liveCache}%` +
           `</span>`
         );
       }
@@ -915,6 +919,7 @@
       <div class="agy-pt-ctx-section">
         <div style="display:flex;justify-content:space-between;"><span>Compactions (nén):</span><strong>${ctx.compactions || 0}</strong></div>
         <div style="display:flex;justify-content:space-between;margin-top:3px;"><span>Input mới / Cache Read:</span><span>${fmtTokens(sp.newInputTokens)} / ${fmtTokens(sp.cacheReadTokens)}</span></div>
+        <div style="display:flex;justify-content:space-between;margin-top:3px;"><span>Cache (Lượt cuối / TB phiên):</span><span>${sp.latestCacheHitPercent != null ? sp.latestCacheHitPercent + '%' : '--'} / ${sp.cacheHitPercent != null ? sp.cacheHitPercent + '%' : '--'}</span></div>
         <div style="display:flex;justify-content:space-between;margin-top:3px;"><span>Output / Thinking:</span><span>${fmtTokens(sp.outputTokens)} / ${fmtTokens(sp.thinkingTokens)}</span></div>
         <div style="display:flex;justify-content:space-between;margin-top:3px;"><span>Tốc độ TB / TTFT TB:</span><span>${sp.avgTps ?? '--'} tok/s · ${fmtDuration(sp.avgTtftMs)}</span></div>
       </div>

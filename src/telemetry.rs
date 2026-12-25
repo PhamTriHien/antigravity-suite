@@ -23,6 +23,7 @@ fn known_model_name(model_enum: i64) -> Option<&'static str> {
         1318 => Some("Gemini 3.8 Flash"),
         1319 => Some("Gemini 3.8 Flash (Medium)"),
         1320 => Some("Gemini 3.8 Flash"),
+        1400 => Some("Claude Opus 5.5 (Low)"),
         1401 => Some("Claude Opus 5.5 (Medium)"),
         1402 => Some("Claude Opus 5.5 (High)"),
         1417 => Some("Gemini 4 Argon (High)"),
@@ -38,6 +39,8 @@ fn known_model_name(model_enum: i64) -> Option<&'static str> {
         1533 => Some("Gemini 4 Neon (Medium)"),
         1535 => Some("Gemini 4 Neon (XHigh)"),
         1537 => Some("Orchestrator (Neon)"),
+        1559 => Some("Gemini 4 Helium (XHigh)"),
+        1667 => Some("Orchestrator (Carbon)"),
         1668 => Some("Orchestrator (Argon)"),
         1669 => Some("Gemini 4 Hydrogen (Orchestrator)"),
         _ => None,
@@ -65,6 +68,18 @@ pub fn short_model_name(name: &str) -> String {
     let parts: Vec<&str> = lower.split([' ', '-']).filter(|s| !s.is_empty()).collect();
     if parts.len() >= 3 && parts[0] == "gemini" && parts[1] == "4" {
         let mut chars = parts[2].chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+        }
+    }
+    if parts.len() >= 2
+        && parts[0] == "gemini"
+        && matches!(
+            parts[1],
+            "neon" | "carbon" | "argon" | "hydrogen" | "helium"
+        )
+    {
+        let mut chars = parts[1].chars();
         if let Some(first) = chars.next() {
             return format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
         }
@@ -113,29 +128,38 @@ fn pricing_key(model: &str, role: &str) -> String {
     let lower = model.trim().to_ascii_lowercase();
     if lower.contains("orchestrator") {
         if role == "execution" && lower.starts_with("orchestrator") {
-            return "gemini-4-hydrogen".to_string();
+            return "gemini-hydrogen".to_string();
         }
         if lower.contains("claude") {
             return model_key(model);
         }
+        if lower.contains("helium") {
+            return "gemini-helium".to_string();
+        }
         if lower.contains("hydrogen") {
-            return "gemini-4-hydrogen".to_string();
+            return "gemini-hydrogen".to_string();
         }
         if lower.contains("neon") {
-            return "gemini-4-neon".to_string();
+            return "gemini-neon".to_string();
         }
         if lower.contains("argon") {
-            return "gemini-4-argon".to_string();
+            return "gemini-argon".to_string();
         }
         if lower.contains("carbon") {
-            return "gemini-4-carbon".to_string();
+            return "gemini-carbon".to_string();
         }
         if role == "execution" {
-            return "gemini-4-hydrogen".to_string();
+            return "gemini-hydrogen".to_string();
         }
-        return "gemini-4-carbon".to_string();
+        return "gemini-carbon".to_string();
     }
-    model_key(model)
+    let key = model_key(model);
+    if let Some(rest) = key.strip_prefix("gemini-4-") {
+        if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+            return format!("gemini-{rest}");
+        }
+    }
+    key
 }
 
 #[derive(Clone, Copy)]
@@ -148,25 +172,31 @@ struct ModelRate {
 
 const PRICING_RATES: &[ModelRate] = &[
     ModelRate {
-        prefix: "gemini-4-carbon",
-        input: 2.0,
-        cache: 0.1,
-        output: 10.0,
+        prefix: "gemini-carbon",
+        input: 4.0,
+        cache: 0.2,
+        output: 20.0,
     },
     ModelRate {
-        prefix: "gemini-4-argon",
-        input: 2.0,
-        cache: 0.1,
-        output: 10.0,
+        prefix: "gemini-argon",
+        input: 4.0,
+        cache: 0.2,
+        output: 20.0,
     },
     ModelRate {
-        prefix: "gemini-4-neon",
+        prefix: "gemini-neon",
         input: 3.0,
         cache: 0.15,
         output: 15.0,
     },
     ModelRate {
-        prefix: "gemini-4-hydrogen",
+        prefix: "gemini-hydrogen",
+        input: 1.5,
+        cache: 0.075,
+        output: 7.5,
+    },
+    ModelRate {
+        prefix: "gemini-helium",
         input: 1.5,
         cache: 0.075,
         output: 7.5,
@@ -313,6 +343,7 @@ pub struct DecodedGeneration {
     pub error: String,
     pub step_indices: Vec<i64>,
     pub model_name: String,
+    pub model_id: String,
     pub model_enum: Option<i64>,
     pub execution_model_enum: Option<i64>,
     pub role: String,
@@ -328,6 +359,40 @@ pub struct DecodedGeneration {
     pub ttft_ms: Option<f64>,
     pub streaming_ms: Option<f64>,
     pub context: Option<DecodedContext>,
+}
+
+fn has_provider_usage(g: &DecodedGeneration) -> bool {
+    g.provider_input_tokens.is_some_and(|v| v > 0)
+}
+
+fn has_landed_context(g: &DecodedGeneration) -> bool {
+    has_provider_usage(g) || (g.context.is_some() && !g.step_indices.is_empty())
+}
+
+fn apportion_counts(weights: &[u64], target_total: u64) -> Vec<u64> {
+    let total_weight: u128 = weights.iter().map(|&w| w as u128).sum();
+    if total_weight == 0 || target_total == 0 {
+        return vec![0; weights.len()];
+    }
+    let target = target_total as u128;
+    let mut counts = Vec::with_capacity(weights.len());
+    let mut remainders = Vec::with_capacity(weights.len());
+    let mut assigned: u128 = 0;
+    for (idx, &w) in weights.iter().enumerate() {
+        let num = target * (w as u128);
+        let base = (num / total_weight) as u64;
+        let rem = num % total_weight;
+        counts.push(base);
+        remainders.push((idx, rem));
+        assigned += base as u128;
+    }
+    remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let leftover = target.saturating_sub(assigned) as usize;
+    for i in 0..leftover {
+        let idx = remainders[i % remainders.len()].0;
+        counts[idx] += 1;
+    }
+    counts
 }
 
 #[derive(Debug, Clone, Default)]
@@ -437,9 +502,10 @@ pub fn decode_generation(index: i64, bytes: &[u8]) -> Option<DecodedGeneration> 
 
     let model_enum = chat.first_i64(3).filter(|&v| v != 0);
     let execution_model_enum = plan_execute.first_i64(1).filter(|&v| v != 0);
+    let model_id = chat.first_string(19);
     let mut model_name = chat.first_string(21);
     if model_name.is_empty() {
-        model_name = chat.first_string(19);
+        model_name = model_id.clone();
     }
     if model_name.is_empty() {
         if let Some(me) = model_enum {
@@ -449,7 +515,9 @@ pub fn decode_generation(index: i64, bytes: &[u8]) -> Option<DecodedGeneration> 
         }
     }
 
-    let role = if let Some(exec_enum) = execution_model_enum {
+    let role = if model_id.to_ascii_lowercase().contains("worker") || model_enum == Some(1669) {
+        "execution".to_string()
+    } else if let Some(exec_enum) = execution_model_enum {
         if model_enum == Some(exec_enum) {
             "execution".to_string()
         } else {
@@ -532,8 +600,13 @@ pub fn decode_generation(index: i64, bytes: &[u8]) -> Option<DecodedGeneration> 
                             tone: "active",
                         });
                     } else if tokens > 0 {
+                        let key = if label.eq_ignore_ascii_case("skills") {
+                            "skills".to_string()
+                        } else {
+                            format!("group-{idx}")
+                        };
                         categories.push(ContextCategory {
-                            key: format!("group-{idx}"),
+                            key,
                             label,
                             tokens,
                             percent: None,
@@ -558,6 +631,7 @@ pub fn decode_generation(index: i64, bytes: &[u8]) -> Option<DecodedGeneration> 
         error: gen.first_string(5),
         step_indices: gen.packed_varints_i64(2),
         model_name,
+        model_id,
         model_enum,
         execution_model_enum,
         role,
@@ -1274,6 +1348,7 @@ pub struct SessionSpeedStats {
     pub avg_tps: Option<f64>,
     pub latest_ttft_ms: Option<f64>,
     pub avg_ttft_ms: Option<f64>,
+    pub latest_cache_hit_percent: Option<f64>,
     pub cache_hit_percent: Option<f64>,
     pub total_input_tokens: u64,
     pub new_input_tokens: u64,
@@ -1372,6 +1447,7 @@ struct GenAccumulator {
     ttft_sum: f64,
     ttft_cnt: usize,
     latest_ttft_ms: Option<f64>,
+    latest_cache_hit_percent: Option<f64>,
     request_count: usize,
     known_exec: Option<i64>,
     has_orchestrator: bool,
@@ -1379,6 +1455,13 @@ struct GenAccumulator {
     orch_order: Vec<String>,
     last_orch_key: String,
     latest_gen: Option<DecodedGeneration>,
+    latest_fallback_gen: Option<DecodedGeneration>,
+    latest_categories_hint: Vec<ContextCategory>,
+    known_max_by_model: HashMap<String, u64>,
+    last_overall_used: u64,
+    last_overall_ctx_used: u64,
+    last_gen_max_step: Option<i64>,
+    session_drop_compactions: u64,
     enum_to_name: HashMap<i64, String>,
     first_resolved_model: String,
     last_resolved_model: String,
@@ -1399,10 +1482,24 @@ impl GenAccumulator {
         }
     }
 
-    fn fold_generation(&mut self, g: &DecodedGeneration, turns: &mut [CachedTurn]) {
+    fn fold_generation(
+        &mut self,
+        g: &DecodedGeneration,
+        turns: &mut [CachedTurn],
+        compaction_steps: &BTreeSet<i64>,
+    ) {
         if let Some(me) = g.model_enum {
             if !g.model_name.is_empty() {
                 self.enum_to_name.insert(me, g.model_name.clone());
+            }
+        }
+        if let Some(ref c) = g.context {
+            if !c.categories.is_empty() {
+                self.latest_categories_hint = c.categories.clone();
+            }
+            if !g.model_name.is_empty() && c.max_tokens > 0 {
+                self.known_max_by_model
+                    .insert(short_model_name(&g.model_name), c.max_tokens);
             }
         }
         let resolved_model = if !g.model_name.is_empty() {
@@ -1429,6 +1526,14 @@ impl GenAccumulator {
             self.total_cache += g.cache_read_tokens;
             self.total_out += g.output_tokens;
             self.total_thinking += g.thinking_tokens;
+
+            if has_provider_usage(g) {
+                let tin = g.input_tokens + g.cache_read_tokens;
+                if tin > 0 {
+                    self.latest_cache_hit_percent =
+                        Some(round1(g.cache_read_tokens as f64 / tin as f64 * 100.0));
+                }
+            }
 
             let role = self.resolve_role(g);
             if let Some(c) = estimate_cost(
@@ -1458,63 +1563,102 @@ impl GenAccumulator {
                 self.ttft_cnt += 1;
             }
 
-            if g.context.is_some() || g.provider_input_tokens.is_some() {
-                self.latest_gen = Some(g.clone());
-            }
-
-            let used = g
-                .provider_input_tokens
-                .filter(|&v| v > 0)
-                .or_else(|| g.context.as_ref().map(|c| c.used_tokens))
-                .unwrap_or(0);
-            if used > 0 && !g.model_name.is_empty() {
-                let raw_max = g
-                    .context
-                    .as_ref()
-                    .map(|c| c.max_tokens)
-                    .filter(|&m| m >= used);
-                let eff_role = if self.has_orchestrator {
-                    if role.is_empty() {
-                        "planner".to_string()
-                    } else {
-                        role
-                    }
-                } else {
-                    String::new()
+            if !has_landed_context(g) {
+                if g.context.is_some() {
+                    self.latest_fallback_gen = Some(g.clone());
+                }
+            } else {
+                let used = g
+                    .provider_input_tokens
+                    .filter(|&v| v > 0)
+                    .or_else(|| g.context.as_ref().map(|c| c.used_tokens))
+                    .unwrap_or(0);
+                let cur_ctx_used = g.context.as_ref().map(|c| c.used_tokens).unwrap_or(0);
+                let g_min_step = g.step_indices.iter().copied().min();
+                let g_max_step = g.step_indices.iter().copied().max();
+                let crossed_db_cp = match (self.last_gen_max_step, g_min_step) {
+                    (Some(prev_s), Some(cur_s)) if cur_s > prev_s => compaction_steps
+                        .range((
+                            std::ops::Bound::Excluded(prev_s),
+                            std::ops::Bound::Included(cur_s),
+                        ))
+                        .next()
+                        .is_some(),
+                    _ => false,
                 };
-                let short = short_model_name(&g.model_name);
-                let key = format!("{eff_role}:{}", short.to_ascii_lowercase());
-                if !self.orch_map.contains_key(&key) {
-                    self.orch_order.push(key.clone());
+                let provider_drop = self.last_overall_used > 0
+                    && used > 0
+                    && (used as f64) < (self.last_overall_used as f64) * 0.72
+                    && self.last_overall_used.saturating_sub(used) > 30_000;
+                let ctx_consistent = self.last_overall_ctx_used == 0
+                    || cur_ctx_used == 0
+                    || (cur_ctx_used as f64) < (self.last_overall_ctx_used as f64) * 0.80;
+                let crossed_drop_cp = provider_drop && ctx_consistent;
+                if crossed_drop_cp {
+                    self.session_drop_compactions += 1;
                 }
-                let prev = self.orch_map.get(&key);
-                let mut comp = prev.map(|p| p.compactions).unwrap_or(0);
-                if let Some(p) = prev {
-                    if p.used_tokens > 0
-                        && (used as f64) < (p.used_tokens as f64) * 0.72
-                        && p.used_tokens.saturating_sub(used) > 30_000
-                    {
-                        comp += 1;
+                if crossed_db_cp || crossed_drop_cp {
+                    self.orch_map.clear();
+                    self.orch_order.clear();
+                    self.last_orch_key.clear();
+                }
+                if used > 0 {
+                    self.last_overall_used = used;
+                }
+                if cur_ctx_used > 0 {
+                    self.last_overall_ctx_used = cur_ctx_used;
+                }
+                if let Some(ms) = g_max_step {
+                    self.last_gen_max_step = Some(self.last_gen_max_step.map_or(ms, |p| p.max(ms)));
+                }
+                self.latest_gen = Some(g.clone());
+
+                if used > 0 && !g.model_name.is_empty() {
+                    let short = short_model_name(&g.model_name);
+                    let raw_max = g
+                        .context
+                        .as_ref()
+                        .map(|c| c.max_tokens)
+                        .filter(|&m| m >= used)
+                        .or_else(|| {
+                            self.known_max_by_model
+                                .get(&short)
+                                .copied()
+                                .filter(|&m| m >= used)
+                        });
+                    let eff_role = if self.has_orchestrator {
+                        if role.is_empty() {
+                            "planner".to_string()
+                        } else {
+                            role
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let key = format!("{eff_role}:{}", short.to_ascii_lowercase());
+                    if !self.orch_map.contains_key(&key) {
+                        self.orch_order.push(key.clone());
                     }
+                    let prev_max = self.orch_map.get(&key).and_then(|p| p.max_tokens);
+                    let resolved_max = raw_max.or(prev_max);
+                    let used_pct = resolved_max
+                        .filter(|&m| m > 0)
+                        .map(|m| round1(used as f64 / m as f64 * 100.0));
+                    self.orch_map.insert(
+                        key.clone(),
+                        OrchestratorModelInfo {
+                            role: eff_role,
+                            short_name: short,
+                            full_name: g.model_name.clone(),
+                            used_tokens: used,
+                            max_tokens: resolved_max,
+                            used_percent: used_pct,
+                            compactions: 0,
+                            is_current: false,
+                        },
+                    );
+                    self.last_orch_key = key;
                 }
-                let resolved_max = raw_max.or_else(|| prev.and_then(|p| p.max_tokens));
-                let used_pct = resolved_max
-                    .filter(|&m| m > 0)
-                    .map(|m| round1(used as f64 / m as f64 * 100.0));
-                self.orch_map.insert(
-                    key.clone(),
-                    OrchestratorModelInfo {
-                        role: eff_role,
-                        short_name: short,
-                        full_name: g.model_name.clone(),
-                        used_tokens: used,
-                        max_tokens: resolved_max,
-                        used_percent: used_pct,
-                        compactions: comp,
-                        is_current: false,
-                    },
-                );
-                self.last_orch_key = key;
             }
         }
 
@@ -1568,6 +1712,14 @@ enum TranscriptUpdate {
     Reset,
 }
 
+struct CheckpointMetrics {
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+    thinking_tokens: u64,
+    cost_usd: Option<f64>,
+}
+
 #[derive(Default)]
 struct CachedSession {
     last_access: u64,
@@ -1584,8 +1736,14 @@ struct CachedSession {
     committed_gen_acc: GenAccumulator,
     tail_gens: BTreeMap<i64, TailGen>,
     committed_turns: Vec<CachedTurn>,
+    all_compaction_steps: BTreeSet<i64>,
     committed_checkpoint_count: u64,
     committed_latest_checkpoint: Option<(i64, u64)>,
+    committed_checkpoint_reqs: usize,
+    committed_checkpoint_in: u64,
+    committed_checkpoint_cache: u64,
+    committed_checkpoint_out: u64,
+    committed_checkpoint_thinking: u64,
     committed_checkpoint_cost: f64,
     committed_checkpoint_priced: bool,
     tail_checkpoints: BTreeMap<i64, CheckpointEval>,
@@ -1660,13 +1818,13 @@ impl CachedSession {
         TranscriptUpdate::Updated(read_any)
     }
 
-    fn checkpoint_cost(
+    fn checkpoint_metrics(
         cp: &CheckpointEval,
         gen_acc: &GenAccumulator,
         recent_covered_steps: &HashSet<i64>,
         recent_covered_req_ids: &VecDeque<(i64, String)>,
         tail_gens: &BTreeMap<i64, TailGen>,
-    ) -> Option<f64> {
+    ) -> Option<CheckpointMetrics> {
         if recent_covered_steps.contains(&cp.idx)
             || tail_gens
                 .values()
@@ -1705,13 +1863,20 @@ impl CachedSession {
         } else {
             "checkpoint"
         };
-        estimate_cost(
+        let cost_usd = estimate_cost(
             &model_name,
             role,
             parsed.input_tokens,
             parsed.cache_read_tokens,
             parsed.output_tokens,
-        )
+        );
+        Some(CheckpointMetrics {
+            input_tokens: parsed.input_tokens,
+            cache_read_tokens: parsed.cache_read_tokens,
+            output_tokens: parsed.output_tokens,
+            thinking_tokens: parsed.thinking_tokens,
+            cost_usd,
+        })
     }
 
     fn record_gen_coverage(&mut self, g: &DecodedGeneration) {
@@ -1765,8 +1930,14 @@ impl CachedSession {
             self.last_max_step = None;
             self.committed_gen_acc = GenAccumulator::default();
             self.tail_gens.clear();
+            self.all_compaction_steps.clear();
             self.committed_checkpoint_count = 0;
             self.committed_latest_checkpoint = None;
+            self.committed_checkpoint_reqs = 0;
+            self.committed_checkpoint_in = 0;
+            self.committed_checkpoint_cache = 0;
+            self.committed_checkpoint_out = 0;
+            self.committed_checkpoint_thinking = 0;
             self.committed_checkpoint_cost = 0.0;
             self.committed_checkpoint_priced = false;
             self.tail_checkpoints.clear();
@@ -2026,6 +2197,11 @@ impl CachedSession {
                     None
                 };
                 let meta = parse_checkpoint_metadata(&metadata_bytes, &timing);
+                if is_compaction {
+                    self.all_compaction_steps.insert(idx);
+                } else {
+                    self.all_compaction_steps.remove(&idx);
+                }
                 self.tail_checkpoints.insert(
                     idx,
                     CheckpointEval {
@@ -2084,6 +2260,11 @@ impl CachedSession {
                 None
             };
             let meta = parse_checkpoint_metadata(&metadata_bytes, &timing);
+            if is_compaction {
+                self.all_compaction_steps.insert(idx);
+            } else {
+                self.all_compaction_steps.remove(&idx);
+            }
             self.tail_checkpoints.insert(
                 idx,
                 CheckpointEval {
@@ -2110,8 +2291,14 @@ impl CachedSession {
         self.steps_cols = None;
         self.committed_gen_acc = GenAccumulator::default();
         self.tail_gens.clear();
+        self.all_compaction_steps.clear();
         self.committed_checkpoint_count = 0;
         self.committed_latest_checkpoint = None;
+        self.committed_checkpoint_reqs = 0;
+        self.committed_checkpoint_in = 0;
+        self.committed_checkpoint_cache = 0;
+        self.committed_checkpoint_out = 0;
+        self.committed_checkpoint_thinking = 0;
         self.committed_checkpoint_cost = 0.0;
         self.committed_checkpoint_priced = false;
         self.tail_checkpoints.clear();
@@ -2164,8 +2351,11 @@ impl CachedSession {
                 if self.committed_turns.is_empty() {
                     self.turns_were_empty_on_promote = true;
                 }
-                self.committed_gen_acc
-                    .fold_generation(&g, &mut self.committed_turns);
+                self.committed_gen_acc.fold_generation(
+                    &g,
+                    &mut self.committed_turns,
+                    &self.all_compaction_steps,
+                );
                 self.record_gen_coverage(&g);
             }
         }
@@ -2183,15 +2373,22 @@ impl CachedSession {
                         self.committed_latest_checkpoint = Some((cp.idx, tokens));
                     }
                 }
-                if let Some(cost) = Self::checkpoint_cost(
+                if let Some(m) = Self::checkpoint_metrics(
                     &cp,
                     &self.committed_gen_acc,
                     &self.recent_covered_steps,
                     &self.recent_covered_req_ids,
                     &self.tail_gens,
                 ) {
-                    self.committed_checkpoint_cost += cost;
-                    self.committed_checkpoint_priced = true;
+                    self.committed_checkpoint_reqs += 1;
+                    self.committed_checkpoint_in += m.input_tokens;
+                    self.committed_checkpoint_cache += m.cache_read_tokens;
+                    self.committed_checkpoint_out += m.output_tokens;
+                    self.committed_checkpoint_thinking += m.thinking_tokens;
+                    if let Some(cost) = m.cost_usd {
+                        self.committed_checkpoint_cost += cost;
+                        self.committed_checkpoint_priced = true;
+                    }
                 }
             }
         }
@@ -2258,11 +2455,16 @@ impl CachedSession {
         let mut turns = self.committed_turns.clone();
 
         for tg in self.tail_gens.values() {
-            acc.fold_generation(&tg.gen, &mut turns);
+            acc.fold_generation(&tg.gen, &mut turns, &self.all_compaction_steps);
         }
 
         let mut db_comp = self.committed_checkpoint_count;
         let mut latest_cp = self.committed_latest_checkpoint;
+        let mut comp_reqs = self.committed_checkpoint_reqs;
+        let mut comp_in = self.committed_checkpoint_in;
+        let mut comp_cache = self.committed_checkpoint_cache;
+        let mut comp_out = self.committed_checkpoint_out;
+        let mut comp_thinking = self.committed_checkpoint_thinking;
         let mut sum_cost = acc.sum_cost + self.committed_checkpoint_cost;
         let mut any_priced = acc.any_priced || self.committed_checkpoint_priced;
 
@@ -2273,20 +2475,30 @@ impl CachedSession {
                     latest_cp = Some((cp.idx, tokens));
                 }
             }
-            if let Some(cost) = Self::checkpoint_cost(
+            if let Some(m) = Self::checkpoint_metrics(
                 cp,
                 &acc,
                 &self.recent_covered_steps,
                 &self.recent_covered_req_ids,
                 &self.tail_gens,
             ) {
-                sum_cost += cost;
-                any_priced = true;
+                comp_reqs += 1;
+                comp_in += m.input_tokens;
+                comp_cache += m.cache_read_tokens;
+                comp_out += m.output_tokens;
+                comp_thinking += m.thinking_tokens;
+                if let Some(cost) = m.cost_usd {
+                    sum_cost += cost;
+                    any_priced = true;
+                }
             }
         }
 
-        let detected_comp: u64 = acc.orch_map.values().map(|m| m.compactions).sum();
-        let compactions = db_comp.max(detected_comp);
+        let compactions = if db_comp > 0 {
+            db_comp
+        } else {
+            acc.session_drop_compactions
+        };
 
         let mut orchestrator_models: Vec<OrchestratorModelInfo> = acc
             .orch_order
@@ -2301,12 +2513,22 @@ impl CachedSession {
             orchestrator_models[0].compactions = compactions;
         }
 
-        let context = acc.latest_gen.as_ref().map(|g| {
+        let latest_gen_opt = acc.latest_gen.as_ref().or(acc.latest_fallback_gen.as_ref());
+        let context = latest_gen_opt.map(|g| {
             let reported_max = g
                 .context
                 .as_ref()
                 .map(|c| c.max_tokens)
-                .filter(|&m| m > 0);
+                .filter(|&m| m > 0)
+                .or_else(|| {
+                    if !g.model_name.is_empty() {
+                        acc.known_max_by_model
+                            .get(&short_model_name(&g.model_name))
+                            .copied()
+                    } else {
+                        None
+                    }
+                });
             let actual_used = g
                 .provider_input_tokens
                 .filter(|&v| v > 0)
@@ -2318,6 +2540,10 @@ impl CachedSession {
                 .as_ref()
                 .map(|c| c.categories.clone())
                 .unwrap_or_default();
+            if categories.is_empty() && !acc.latest_categories_hint.is_empty() {
+                categories = acc.latest_categories_hint.clone();
+            }
+            let mut compacted_pending = false;
 
             if let Some((cp_step, cp_tokens)) = latest_cp {
                 let gen_max_step = g.step_indices.iter().copied().max().unwrap_or(-1);
@@ -2342,6 +2568,7 @@ impl CachedSession {
                     };
                     let est_total = fixed_tok + summary_est;
                     if est_total < actual_used {
+                        compacted_pending = true;
                         used_tokens = est_total;
                         if !non_msg.is_empty() {
                             categories = non_msg;
@@ -2362,9 +2589,10 @@ impl CachedSession {
             let max_tokens = reported_max.filter(|&m| used_tokens <= m);
             let cat_sum: u64 = categories.iter().map(|c| c.tokens).sum();
             if cat_sum > 0 {
-                for cat in &mut categories {
-                    cat.tokens = ((used_tokens as f64) * (cat.tokens as f64) / (cat_sum as f64))
-                        .round() as u64;
+                let weights: Vec<u64> = categories.iter().map(|c| c.tokens).collect();
+                let counts = apportion_counts(&weights, used_tokens);
+                for (cat, count) in categories.iter_mut().zip(counts) {
+                    cat.tokens = count;
                     cat.percent = max_tokens.map(|m| round1(cat.tokens as f64 / m as f64 * 100.0));
                 }
             } else if used_tokens > 0 {
@@ -2387,6 +2615,16 @@ impl CachedSession {
                 });
             }
 
+            if compacted_pending {
+                orchestrator_models.retain(|m| m.is_current);
+                if let Some(cur) = orchestrator_models.first_mut() {
+                    cur.used_tokens = used_tokens;
+                    cur.max_tokens = max_tokens;
+                    cur.used_percent =
+                        max_tokens.map(|m| round1(used_tokens as f64 / m as f64 * 100.0));
+                }
+            }
+
             SessionContextSnapshot {
                 used_tokens,
                 max_tokens,
@@ -2398,9 +2636,14 @@ impl CachedSession {
             }
         });
 
-        let total_in = acc.total_new_in + acc.total_cache;
+        let total_new_in = acc.total_new_in + comp_in;
+        let total_cache = acc.total_cache + comp_cache;
+        let total_out = acc.total_out + comp_out;
+        let total_thinking = acc.total_thinking + comp_thinking;
+        let total_in = total_new_in + total_cache;
+        let request_count = acc.request_count + comp_reqs;
         let cache_hit_percent = if total_in > 0 {
-            Some(round1(acc.total_cache as f64 / total_in as f64 * 100.0))
+            Some(round1(total_cache as f64 / total_in as f64 * 100.0))
         } else {
             None
         };
@@ -2425,14 +2668,15 @@ impl CachedSession {
                 avg_tps,
                 latest_ttft_ms: acc.latest_ttft_ms.map(|v| v.round()),
                 avg_ttft_ms,
+                latest_cache_hit_percent: acc.latest_cache_hit_percent,
                 cache_hit_percent,
                 total_input_tokens: total_in,
-                new_input_tokens: acc.total_new_in,
-                cache_read_tokens: acc.total_cache,
-                output_tokens: acc.total_out,
-                thinking_tokens: acc.total_thinking,
+                new_input_tokens: total_new_in,
+                cache_read_tokens: total_cache,
+                output_tokens: total_out,
+                thinking_tokens: total_thinking,
                 estimated_cost_usd: if any_priced { Some(sum_cost) } else { None },
-                request_count: acc.request_count,
+                request_count,
             },
             turns: turns.into_iter().map(|t| t.summary).collect(),
         }
@@ -2467,6 +2711,7 @@ impl SessionTelemetryCache {
                         avg_tps: None,
                         latest_ttft_ms: None,
                         avg_ttft_ms: None,
+                        latest_cache_hit_percent: None,
                         cache_hit_percent: None,
                         total_input_tokens: 0,
                         new_input_tokens: 0,
@@ -3424,6 +3669,286 @@ mod tests {
         assert!(did_io6);
         assert_eq!(inc6.speed.output_tokens, 340);
         assert_eq_ignoring_ts(&inc6, &build_session_telemetry(&temp_root, "conv-inc"));
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn context_cache_compaction_orchestrator_and_pricing_accuracy() {
+        assert_eq!(short_model_name("Gemini Neon (XHigh)"), "Neon");
+        assert_eq!(short_model_name("Gemini 4 Neon (XHigh)"), "Neon");
+        assert_eq!(short_model_name("Gemini Helium (XHigh)"), "Helium");
+        assert_eq!(known_model_name(1400), Some("Claude Opus 5.5 (Low)"));
+        assert_eq!(known_model_name(1559), Some("Gemini 4 Helium (XHigh)"));
+        assert_eq!(known_model_name(1667), Some("Orchestrator (Carbon)"));
+
+        let neon_new = estimate_cost("Gemini Neon (XHigh)", "", 1_000_000, 1_000_000, 100_000)
+            .expect("Gemini Neon priced");
+        let neon_old = estimate_cost("Gemini 4 Neon (XHigh)", "", 1_000_000, 1_000_000, 100_000)
+            .expect("Gemini 4 Neon priced");
+        assert!((neon_new - neon_old).abs() < 1e-9);
+        assert!((neon_new - 4.65).abs() < 1e-6);
+
+        let helium = estimate_cost("Gemini Helium (XHigh)", "", 1_000_000, 1_000_000, 100_000)
+            .expect("Gemini Helium priced");
+        assert!((helium - 2.325).abs() < 1e-6);
+
+        let worker = estimate_cost(
+            "Gemini 4 Hydrogen (Orchestrator)",
+            "execution",
+            1_000_000,
+            0,
+            0,
+        )
+        .expect("worker priced");
+        assert!((worker - 1.5).abs() < 1e-6);
+
+        let opus_low = estimate_cost("Claude Opus 5.5 (Low)", "", 1_000_000, 0, 0)
+            .expect("Claude Opus 5.5 Low priced");
+        assert!((opus_low - 4.0).abs() < 1e-6);
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("agy_acc_test_{uniq}"));
+        let conv_dir = temp_root.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let db_path = conv_dir.join("conv-acc.db");
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let make_group = |label: &str, tokens: u64| -> Vec<u8> {
+            let mut g = pb_bytes(1, label.as_bytes());
+            g.extend_from_slice(&pb_varint(4, tokens));
+            g
+        };
+
+        let make_gen_full = |model_display: &str,
+                             model_id: &str,
+                             model_enum: u64,
+                             exec_enum: Option<u64>,
+                             input: u64,
+                             cache: u64,
+                             out: u64,
+                             ctx_used: u64,
+                             ctx_max: u64,
+                             groups: &[(&str, u64)],
+                             steps: &[u64],
+                             err: &str|
+         -> Vec<u8> {
+            let mut usage = pb_varint(2, input);
+            usage.extend_from_slice(&pb_varint(5, cache));
+            usage.extend_from_slice(&pb_varint(3, out));
+            let mut ctx = pb_varint(1, ctx_used);
+            ctx.extend_from_slice(&pb_varint(4, ctx_max));
+            if !groups.is_empty() {
+                let mut breakdown = Vec::new();
+                for (lbl, tok) in groups {
+                    breakdown.extend_from_slice(&pb_bytes(1, &make_group(lbl, *tok)));
+                }
+                ctx.extend_from_slice(&pb_bytes(3, &breakdown));
+            }
+            let start = pb_bytes(10, &ctx);
+            let mut chat = pb_varint(3, model_enum);
+            if !model_id.is_empty() {
+                chat.extend_from_slice(&pb_bytes(19, model_id.as_bytes()));
+            }
+            chat.extend_from_slice(&pb_bytes(21, model_display.as_bytes()));
+            chat.extend_from_slice(&pb_bytes(4, &usage));
+            chat.extend_from_slice(&pb_bytes(9, &start));
+            let mut gen = pb_bytes(1, &chat);
+            for &s in steps {
+                gen.extend_from_slice(&pb_varint(2, s));
+            }
+            if let Some(ee) = exec_enum {
+                let pe = pb_varint(1, ee);
+                let cfg = pb_bytes(60, &pe);
+                gen.extend_from_slice(&pb_bytes(3, &cfg));
+            }
+            if !err.is_empty() {
+                gen.extend_from_slice(&pb_bytes(5, err.as_bytes()));
+            }
+            gen
+        };
+
+        let make_cp_meta = |ts_secs: u64, model_enum: u64, input: u64, cache: u64, out: u64| -> Vec<u8> {
+            let mut usage = pb_varint(1, model_enum);
+            usage.extend_from_slice(&pb_varint(2, input));
+            usage.extend_from_slice(&pb_varint(3, out));
+            usage.extend_from_slice(&pb_varint(5, cache));
+            let mut meta = pb_ts(1, ts_secs, 0);
+            meta.extend_from_slice(&pb_bytes(9, &usage));
+            meta
+        };
+
+        let make_cp_payload = |summary: &str| -> Vec<u8> {
+            let cp = pb_bytes(5, summary.as_bytes());
+            pb_bytes(30, &cp)
+        };
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);
+                 CREATE INDEX idx_steps_step_type ON steps(step_type);",
+            )
+            .unwrap();
+
+            // Single compaction checkpoint at step 10 with uncovered input tokens
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (10, 23, 3, ?1, ?2)",
+                rusqlite::params![
+                    make_cp_meta(now_secs - 20, 1535, 100_000, 0, 2_000),
+                    make_cp_payload("Summary of prior work"),
+                ],
+            )
+            .unwrap();
+
+            // Pre-compaction: Gemini 4 Neon + Hydrogen worker (both drop after step 10)
+            let g0 = make_gen_full(
+                "Gemini 4 Neon (XHigh)",
+                "gemini-4-neon",
+                1535,
+                None,
+                100_000,
+                100_000,
+                100,
+                220_000,
+                512_000,
+                &[],
+                &[1],
+                "",
+            );
+            let g1 = make_gen_full(
+                "Gemini 4 Hydrogen (Orchestrator)",
+                "gemini-flash-worker-agy",
+                1669,
+                None,
+                50_000,
+                150_000,
+                100,
+                220_000,
+                512_000,
+                &[],
+                &[2],
+                "",
+            );
+            // Post-compaction: Gemini Neon (unifies with "Neon") + Gemini Helium (executor)
+            let g2 = make_gen_full(
+                "Gemini Neon (XHigh)",
+                "gemini-4-neon",
+                1535,
+                None,
+                10_000,
+                40_000,
+                100,
+                60_000,
+                512_000,
+                &[],
+                &[11],
+                "",
+            );
+            let g3 = make_gen_full(
+                "Gemini Helium (XHigh)",
+                "gemini-4-helium",
+                1559,
+                Some(1559),
+                30_000,
+                30_000,
+                100,
+                70_000,
+                512_000,
+                &[("System Prompt", 10_000), ("Skills", 20_000), ("Chat Messages", 40_000)],
+                &[12],
+                "",
+            );
+            // Trailing 429 error row with zero usage and empty steps must NOT corrupt context or latest cache hit
+            let g4 = make_gen_full(
+                "Gemini Helium (XHigh)",
+                "",
+                1559,
+                None,
+                0,
+                0,
+                0,
+                99_999,
+                512_000,
+                &[],
+                &[],
+                "HTTP 429 quota reached",
+            );
+
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1), (1, ?2), (2, ?3), (3, ?4), (4, ?5)",
+                rusqlite::params![g0, g1, g2, g3, g4],
+            )
+            .unwrap();
+        }
+
+        let mut cache = SessionTelemetryCache::default();
+        let (inc, _) = cache.get_or_update(&temp_root, "conv-acc");
+        let full = build_session_telemetry(&temp_root, "conv-acc");
+
+        let mut vi = serde_json::to_value(&inc).unwrap();
+        let mut vf = serde_json::to_value(&full).unwrap();
+        vi.as_object_mut().unwrap().remove("updatedAtMs");
+        vf.as_object_mut().unwrap().remove("updatedAtMs");
+        assert_eq!(vi, vf);
+
+        let ctx = full.context.expect("context present");
+        assert_eq!(ctx.compactions, 1);
+        assert_eq!(ctx.used_tokens, 60_000);
+        assert!(ctx.has_orchestrator);
+        assert_eq!(ctx.orchestrator_models.len(), 2);
+        assert_eq!(ctx.orchestrator_models[0].short_name, "Neon");
+        assert_eq!(ctx.orchestrator_models[0].role, "planner");
+        assert_eq!(ctx.orchestrator_models[1].short_name, "Helium");
+        assert_eq!(ctx.orchestrator_models[1].role, "execution");
+        assert!(ctx.orchestrator_models[1].is_current);
+
+        // Categories (excluding free) sum exactly to used_tokens, and top-level Skills has key "skills"
+        let active_sum: u64 = ctx
+            .categories
+            .iter()
+            .filter(|c| c.tone != "free")
+            .map(|c| c.tokens)
+            .sum();
+        assert_eq!(active_sum, ctx.used_tokens);
+        assert!(ctx.categories.iter().any(|c| c.key == "skills" && c.label == "Skills"));
+
+        // Speed includes uncovered checkpoint tokens + preserves latest valid cache hit (30k/60k = 50.0%)
+        assert_eq!(full.speed.latest_cache_hit_percent, Some(50.0));
+        assert_eq!(full.speed.new_input_tokens, 290_000);
+        assert_eq!(full.speed.cache_read_tokens, 320_000);
+        assert_eq!(full.speed.total_input_tokens, 610_000);
+        assert_eq!(full.speed.cache_hit_percent, Some(52.5));
+        assert_eq!(full.speed.request_count, 6);
+        assert!(full.speed.estimated_cost_usd.is_some_and(|c| c > 0.0));
+
+        // Verify worker role detection directly via decode_generation
+        let wg = decode_generation(
+            0,
+            &make_gen_full(
+                "Gemini 4 Hydrogen (Orchestrator)",
+                "gemini-flash-worker-agy",
+                1669,
+                None,
+                1000,
+                0,
+                10,
+                1000,
+                512_000,
+                &[],
+                &[1],
+                "",
+            ),
+        )
+        .unwrap();
+        assert_eq!(wg.role, "execution");
 
         let _ = fs::remove_dir_all(&temp_root);
     }
